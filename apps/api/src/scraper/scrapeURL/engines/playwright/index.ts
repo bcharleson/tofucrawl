@@ -19,6 +19,10 @@ export async function scrapeURLWithPlaywright(
       timeout: meta.abort.scrapeTimeout(),
       headers: meta.options.headers,
       skip_tls_verification: meta.options.skipTlsVerification,
+      ...(((meta.rewrittenUrl ?? meta.url).includes("linkedin.com") ||
+        meta.options.headers?.["x-tofu-site-preset"] === "linkedin") && {
+        site_preset: "linkedin" as const,
+      }),
     },
     method: "POST",
     logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),

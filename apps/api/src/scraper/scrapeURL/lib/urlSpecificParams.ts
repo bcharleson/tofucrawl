@@ -40,4 +40,13 @@ export const urlSpecificParams: Record<string, UrlSpecificParams> = {
     scrapeOptions: {},
     internalOptions: { forceEngine: "fire-engine;tlsclient" },
   },
+  "linkedin.com": {
+    scrapeOptions: {
+      waitFor: 5000,
+      headers: {
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    },
+    internalOptions: { forceEngine: "playwright" },
+  },
 };

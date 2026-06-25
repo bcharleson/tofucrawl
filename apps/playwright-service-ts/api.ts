@@ -178,7 +178,59 @@ interface UrlModel {
   headers?: { [key: string]: string };
   check_selector?: string;
   skip_tls_verification?: boolean;
+  /** TofuCrawl preset: applies site-specific defaults (e.g. linkedin) */
+  site_preset?: 'linkedin';
+  /** Explicit cookies — seeded into Playwright context (preferred over Cookie header) */
+  cookies?: Array<{ name: string; value: string; domain?: string; path?: string }>;
 }
+
+const LINKEDIN_PRESET = {
+  wait_after_load: 5000,
+  timeout: 45000,
+  check_selector: 'main, .scaffold-layout__main, #main-content',
+  headers: {
+    'Accept-Language': 'en-US,en;q=0.9',
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  },
+} as const;
+
+const applySitePreset = (
+  preset: UrlModel['site_preset'],
+  model: UrlModel,
+): UrlModel => {
+  if (preset !== 'linkedin') return model;
+  return {
+    ...model,
+    wait_after_load: model.wait_after_load ?? LINKEDIN_PRESET.wait_after_load,
+    timeout: model.timeout ?? LINKEDIN_PRESET.timeout,
+    check_selector: model.check_selector ?? LINKEDIN_PRESET.check_selector,
+    headers: { ...LINKEDIN_PRESET.headers, ...model.headers },
+  };
+};
+
+const seedCookies = async (
+  context: BrowserContext,
+  url: string,
+  cookies: UrlModel['cookies'],
+): Promise<void> => {
+  if (!cookies?.length) return;
+
+  const normalized = cookies.map(cookie => {
+    if (cookie.domain) {
+      return {
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain.startsWith('.') ? cookie.domain : `.${cookie.domain}`,
+        path: cookie.path ?? '/',
+      };
+    }
+    return { name: cookie.name, value: cookie.value, url };
+  });
+
+  await context.addCookies(normalized);
+};
+
 
 let browser: Browser;
 
@@ -354,13 +406,25 @@ app.get('/health', async (req: Request, res: Response) => {
 });
 
 app.post('/scrape', async (req: Request, res: Response) => {
-  const { url, wait_after_load = 0, timeout = 15000, headers, check_selector, skip_tls_verification = false }: UrlModel = req.body;
+  const rawModel: UrlModel = req.body;
+  const model = applySitePreset(rawModel.site_preset, rawModel);
+  const {
+    url,
+    wait_after_load = 0,
+    timeout = 15000,
+    headers,
+    check_selector,
+    skip_tls_verification = false,
+    cookies,
+  } = model;
 
   console.log(`================= Scrape Request =================`);
   console.log(`URL: ${url}`);
+  console.log(`Site Preset: ${rawModel.site_preset ?? 'None'}`);
   console.log(`Wait After Load: ${wait_after_load}`);
   console.log(`Timeout: ${timeout}`);
   console.log(`Headers: ${headers ? JSON.stringify(headers) : 'None'}`);
+  console.log(`Cookies: ${cookies?.length ?? 0} explicit`);
   console.log(`Check Selector: ${check_selector ? check_selector : 'None'}`);
   console.log(`Skip TLS Verification: ${skip_tls_verification}`);
   console.log(`==================================================`);
@@ -412,6 +476,8 @@ app.post('/scrape', async (req: Request, res: Response) => {
     requestContext = contextBundle.context;
     securityState = contextBundle.securityState;
     page = await requestContext.newPage();
+
+    await seedCookies(requestContext, url, cookies);
 
     if (headers) {
       // A Cookie header passed through setExtraHTTPHeaders is sent on the first
