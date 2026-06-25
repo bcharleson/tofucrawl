@@ -1,0 +1,26 @@
+# TofuCrawl edge proxy — TLS + Bearer token auth
+#
+# Install: copy to /etc/caddy/Caddyfile and set env vars below.
+#   export TOFUCRAWL_DOMAIN=tofucrawl.yourdomain.com
+#   export TOFUCRAWL_API_KEY=fc-tofu-your-secret-here
+#
+# Caddy auto-provisions Let's Encrypt certs when TOFUCRAWL_DOMAIN is a real DNS name.
+
+{$TOFUCRAWL_DOMAIN} {
+	@authorized header Authorization "Bearer {$TOFUCRAWL_API_KEY}"
+
+	handle @authorized {
+		reverse_proxy 127.0.0.1:3002 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /health {
+		respond "ok" 200
+	}
+
+	handle {
+		respond "Unauthorized" 401
+	}
+}

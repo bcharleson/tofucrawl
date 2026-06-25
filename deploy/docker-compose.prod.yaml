@@ -1,0 +1,32 @@
+# Production overrides for TofuCrawl on a VPS.
+# Usage: docker compose -f docker-compose.yaml -f deploy/docker-compose.prod.yaml up -d
+
+name: tofucrawl
+
+services:
+  api:
+    ports:
+      - "127.0.0.1:${PORT:-3002}:${INTERNAL_PORT:-3002}"
+    restart: unless-stopped
+    env_file:
+      - .env
+
+  playwright-service:
+    restart: unless-stopped
+    env_file:
+      - .env
+
+  redis:
+    restart: unless-stopped
+
+  rabbitmq:
+    restart: unless-stopped
+
+  nuq-postgres:
+    restart: unless-stopped
+
+  foundationdb:
+    restart: unless-stopped
+
+  foundationdb-init:
+    restart: "no"
