@@ -2,7 +2,7 @@ import { Response } from "express";
 import { z } from "zod";
 import { logger as _logger } from "../../lib/logger";
 import { RequestWithAuth } from "./types";
-import { getScrapeZDR } from "../../lib/zdr-helpers";
+import { externalRequestId } from "../../lib/external-request-id";
 import { getMonitorDiffArtifact } from "../../lib/gcs-monitoring";
 import {
   createMonitorSchema,
@@ -25,7 +25,12 @@ import {
   listMonitors,
   updateMonitor,
 } from "../../services/monitoring/store";
-import { enqueueMonitorCheck } from "../../services/monitoring/scheduler";
+import {
+  enqueueMonitorCheck,
+  MONITOR_ZDR_REFUSED_ERROR,
+  monitorIsSearch,
+  monitorRefusedForZdr,
+} from "../../services/monitoring/scheduler";
 import {
   estimateRunsPerMonth,
   validateMonitorCron,
@@ -62,13 +67,10 @@ const monitorCheckParamsSchema = monitorParamsSchema.extend({
 function rejectZdr(
   req: RequestWithAuth<any, any, any>,
   res: Response,
+  targets: { type: string }[],
 ): boolean {
-  if (getScrapeZDR(req.acuc?.flags) === "forced") {
-    res.status(400).json({
-      success: false,
-      error:
-        "Monitoring requires retained snapshots and diffs, and is not supported for zero data retention teams.",
-    });
+  if (monitorRefusedForZdr(req.acuc?.flags, targets)) {
+    res.status(400).json({ success: false, error: MONITOR_ZDR_REFUSED_ERROR });
     return true;
   }
   return false;
@@ -187,9 +189,8 @@ export async function createMonitorController(
   req: RequestWithAuth<{}, any, unknown>,
   res: Response,
 ) {
-  if (rejectZdr(req, res)) return;
-
   const input = createMonitorSchema.parse(req.body);
+  if (rejectZdr(req, res, input.targets)) return;
   let schedule;
   try {
     schedule = validateMonitorCron(
@@ -207,6 +208,7 @@ export async function createMonitorController(
     input,
     nextRunAt: schedule.nextRunAt,
     intervalMs: schedule.intervalMs,
+    partnerJobToken: externalRequestId(req),
   });
 
   trackMonitorConfiguredInterest({
@@ -285,8 +287,6 @@ export async function updateMonitorController(
   req: RequestWithAuth<{ monitorId: string }, any, unknown>,
   res: Response,
 ) {
-  if (rejectZdr(req, res)) return;
-
   const { monitorId } = monitorParamsSchema.parse(req.params);
   const existing = await getMonitorForUpdate(req.auth.team_id, monitorId);
   if (!existing) {
@@ -296,6 +296,7 @@ export async function updateMonitorController(
   const input = updateMonitorSchema.parse(req.body);
 
   const mergedTargets = input.targets ?? existing.targets;
+  if (rejectZdr(req, res, mergedTargets)) return;
   const mergedGoal = input.goal !== undefined ? input.goal : existing.goal;
   const mergedJudgeEnabled =
     input.judgeEnabled !== undefined
@@ -373,7 +374,7 @@ export async function updateMonitorController(
     }),
   );
 
-  // Only re-sync when notification config actually changed.
+  // Only re-sync when notification config changed.
   let subscriptions: Awaited<
     ReturnType<typeof loadEmailRecipientSubscriptions>
   > = [];
@@ -433,12 +434,17 @@ export async function runMonitorController(
   req: RequestWithAuth<{ monitorId: string }, any, unknown>,
   res: Response,
 ) {
-  if (rejectZdr(req, res)) return;
-
   const { monitorId } = monitorParamsSchema.parse(req.params);
   const monitor = await getMonitorForUpdate(req.auth.team_id, monitorId);
   if (!monitor) {
     return res.status(404).json({ success: false, error: "Monitor not found" });
+  }
+  if (rejectZdr(req, res, monitor.targets)) return;
+  if (monitor.status === "paused") {
+    return res.status(409).json({
+      success: false,
+      error: "Monitor is paused. Resume it before running a check.",
+    });
   }
   if (monitor.current_check_id) {
     return res.status(409).json({
@@ -456,6 +462,7 @@ export async function runMonitorController(
     monitorId: monitor.id,
     checkId: check.id,
     teamId: monitor.team_id,
+    search: monitorIsSearch(monitor),
   });
 
   res.status(200).json({
@@ -590,12 +597,11 @@ export async function getMonitorCheckController(
   });
 }
 
-// Unauthenticated POST endpoints — the token is the credential. Backs the
-// firecrawl-web confirm/unsubscribe pages; POST-only so passive GET scanners
-// can't consume tokens against the dashboard URL.
+// Unauthenticated: the token is the credential. POST-only so passive GET
+// scanners can't consume tokens via the dashboard URL.
 
 const emailActionBodySchema = z.object({
-  // 32-byte base64url is 43 chars; range leaves room for future formats.
+  // 32-byte base64url is 43 chars; range leaves room for other formats.
   token: z.string().min(16).max(64),
 });
 
@@ -649,8 +655,7 @@ export async function confirmMonitorEmailController(
 
     const monitorName = await getMonitorNameById(row.monitor_id);
 
-    // Heuristic: if confirmed_at is older than 5s, this call was a no-op
-    // (already confirmed). Used only to flavor the rendered page.
+    // confirmed_at older than 5s means this call was a no-op (already confirmed).
     let result: "confirmed" | "already_confirmed" | "already_unsubscribed";
     if (row.status === "unsubscribed") {
       result = "already_unsubscribed";

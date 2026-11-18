@@ -1,10 +1,26 @@
 import { createHash } from "crypto";
 import { v7 as uuidv7 } from "uuid";
-import { and, asc, count, desc, eq, isNull, ne } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lte,
+  ne,
+  sql,
+} from "drizzle-orm";
 import { db, dbRr } from "../../db/connection";
 import * as schema from "../../db/schema";
 import { monitoringClaimDueMonitors } from "../../db/rpc";
-import { shouldParsePDF } from "../../controllers/v2/types";
+import {
+  getPDFMaxPages,
+  liftCheckPromptInjection,
+  shouldParsePDF,
+} from "../../controllers/v2/types";
 import {
   getNextMonitorRunAt,
   estimateRunsPerMonth,
@@ -37,20 +53,17 @@ function ensureTargetIds(targets: Array<Record<string, any>>): MonitorTarget[] {
 }
 
 const BASE_SCRAPE_CREDITS_PER_PAGE = 1;
-const JSON_SCRAPE_CREDITS_PER_PAGE = 5;
+const JSON_SCRAPE_CREDIT_BONUS = 4;
 const DETERMINISTIC_JSON_SCRAPE_CREDITS_PER_PAGE = 7;
 const SCRAPE_OPTION_CREDIT_BONUS = 4;
 const JUDGE_CREDITS_PER_PAGE = 1;
 const REMOVED_PAGE_CREDITS = 0;
-const X_TWITTER_POSTPROCESSOR_CREDIT_BONUS = 29;
 const DEFAULT_CRAWL_LIMIT_FOR_ESTIMATE = 10000;
 const MONITOR_CHECK_PAGE_BATCH_SIZE = 1000;
 
 type MonitorCreditMetadata = {
   creditsUsed?: unknown;
   numPages?: unknown;
-  proxyUsed?: unknown;
-  postprocessorsUsed?: unknown;
 };
 
 function formatType(format: unknown): string | null {
@@ -95,10 +108,8 @@ function requestsJsonChangeTracking(formats: unknown): boolean {
 
 function estimateBaseCreditsPerPage(
   options: MonitorTarget["scrapeOptions"],
-  params: { includeProxy?: boolean } = {},
 ): number {
   const formats = options?.formats;
-  const includeProxy = params.includeProxy ?? true;
   const usesDeterministicJson = hasFormatOfType(formats, "deterministicJson");
   const usesJsonCredits =
     hasFormatOfType(formats, "json") || requestsJsonChangeTracking(formats);
@@ -108,12 +119,19 @@ function estimateBaseCreditsPerPage(
     credits += SCRAPE_OPTION_CREDIT_BONUS;
   }
 
-  // Deterministic JSON generates a reusable extractor and costs more than plain
-  // JSON; both override the base scrape credit (mirrors estimateActualCredits).
+  // Deterministic JSON is a flat per-page rate that overrides the base scrape
+  // credit. Plain JSON adds its premium on top, so an earlier surcharge such
+  // as lockdown survives. This mirrors calculateCreditsToBeBilled.
   if (usesDeterministicJson) {
     credits = DETERMINISTIC_JSON_SCRAPE_CREDITS_PER_PAGE;
   } else if (usesJsonCredits) {
-    credits = JSON_SCRAPE_CREDITS_PER_PAGE;
+    credits += JSON_SCRAPE_CREDIT_BONUS;
+  }
+
+  // The prompt injection guard bills +4 in calculateCreditsToBeBilled. The
+  // estimate cannot know whether the guard ran, so it assumes it does.
+  if (liftCheckPromptInjection(options ?? {}).checkPromptInjection === true) {
+    credits += SCRAPE_OPTION_CREDIT_BONUS;
   }
 
   if (hasAnyFormatOfType(formats, ["question", "query"])) {
@@ -129,13 +147,6 @@ function estimateBaseCreditsPerPage(
   }
 
   if (hasFormatOfType(formats, "video")) {
-    credits += SCRAPE_OPTION_CREDIT_BONUS;
-  }
-
-  if (
-    includeProxy &&
-    (options?.proxy === "stealth" || options?.proxy === "enhanced")
-  ) {
     credits += SCRAPE_OPTION_CREDIT_BONUS;
   }
 
@@ -201,12 +212,15 @@ function estimateTargetPageCount(target: MonitorTarget): number {
 export function estimateMonitorCreditsPerRun(
   targets: MonitorTarget[],
   judgeEnabled: boolean = false,
+  previousPages: Array<
+    Pick<MonitorPageRow, "target_id" | "url" | "metadata">
+  > = [],
 ): number {
   const baseCredits = targets.reduce(
     (sum, target) => sum + estimateTargetBaseCredits(target, judgeEnabled),
     0,
   );
-  // Per-page judge allowance is scrape/crawl only (search judging is folded in above).
+  // Per-page judge allowance is scrape/crawl only; search judging is folded in above.
   const judgeCredits = judgeEnabled
     ? targets.reduce(
         (sum, target) =>
@@ -216,7 +230,45 @@ export function estimateMonitorCreditsPerRun(
         0,
       )
     : 0;
-  return baseCredits + judgeCredits;
+  // The base estimate counts URLs, but a PDF bills per document page. Keep
+  // the allowance for new URLs and add the extra pages we already know about.
+  const pdfCredits = targets.reduce((sum, target) => {
+    if (
+      target.type === "search" ||
+      !shouldParsePDF(target.scrapeOptions?.parsers as any)
+    ) {
+      return sum;
+    }
+    const maxPages = getPDFMaxPages(target.scrapeOptions?.parsers as any);
+    const urls = target.type === "scrape" ? new Set(target.urls) : null;
+    const extraPages = previousPages
+      .filter(
+        page => page.target_id === target.id && (!urls || urls.has(page.url)),
+      )
+      .map(page => {
+        const numPages = (page.metadata as MonitorCreditMetadata | null)
+          ?.numPages;
+        if (
+          typeof numPages !== "number" ||
+          !Number.isSafeInteger(numPages) ||
+          numPages <= 1
+        ) {
+          return 0;
+        }
+        return Math.max(0, Math.min(numPages, maxPages ?? numPages) - 1);
+      })
+      .sort((a, b) => b - a)
+      .slice(0, estimateTargetPageCount(target));
+    const creditsPerExtraPage = 1 + (target.scrapeOptions?.redactPII ? 4 : 0);
+    return (
+      sum +
+      extraPages.reduce(
+        (total, pages) => total + pages * creditsPerExtraPage,
+        0,
+      )
+    );
+  }, 0);
+  return baseCredits + judgeCredits + pdfCredits;
 }
 
 export function calculateMonitorCheckActualCreditsFromPages(
@@ -231,9 +283,7 @@ export function calculateMonitorCheckActualCreditsFromPages(
   const baseCreditsByTarget = new Map(
     targets.map(target => [
       target.id,
-      estimateBaseCreditsPerPage(target.scrapeOptions, {
-        includeProxy: false,
-      }),
+      estimateBaseCreditsPerPage(target.scrapeOptions),
     ]),
   );
   const targetsById = new Map(targets.map(target => [target.id, target]));
@@ -253,9 +303,8 @@ export function calculateMonitorCheckActualCreditsFromPages(
       baseCreditsByTarget.get(page.target_id ?? "") ??
       BASE_SCRAPE_CREDITS_PER_PAGE;
 
-    // Monitor-specific fallback only: new rows should prefer metadata.creditsUsed
-    // when the scrape path provides it. If it is missing, use retained monitor
-    // metadata to avoid obvious undercounts for PDFs and special postprocessors.
+    // Fallback when metadata.creditsUsed is missing: use retained metadata to avoid
+    // undercounting PDFs and special postprocessors.
     if (
       target &&
       shouldParsePDF(target.scrapeOptions?.parsers as any) &&
@@ -263,25 +312,6 @@ export function calculateMonitorCheckActualCreditsFromPages(
       metadata.numPages > 1
     ) {
       credits += metadata.numPages - 1;
-    }
-
-    const requestedPremiumProxy =
-      target?.scrapeOptions?.proxy === "stealth" ||
-      target?.scrapeOptions?.proxy === "enhanced";
-    const usedPremiumProxy =
-      metadata?.proxyUsed === "stealth" || metadata?.proxyUsed === "enhanced";
-    if (
-      usedPremiumProxy ||
-      (metadata?.proxyUsed == null && requestedPremiumProxy)
-    ) {
-      credits += SCRAPE_OPTION_CREDIT_BONUS;
-    }
-
-    if (
-      Array.isArray(metadata?.postprocessorsUsed) &&
-      metadata.postprocessorsUsed.includes("x-twitter")
-    ) {
-      credits += X_TWITTER_POSTPROCESSOR_CREDIT_BONUS;
     }
 
     return credits;
@@ -301,7 +331,7 @@ export function calculateMonitorCheckActualCreditsFromPages(
   }
 
   return pages.reduce((total, page) => {
-    // Search pages carry no per-page credit — billed at check level.
+    // Search pages carry no per-page credit; billed at check level.
     const target = targetsById.get(page.target_id ?? "");
     if (target?.type === "search") {
       return total;
@@ -323,7 +353,6 @@ export function calculateMonitorCheckActualCreditsFromPages(
   }, 0);
 }
 
-// Sum the flat searchCredits + judgeCredits recorded on a check's target_results.
 export function flatSearchTargetCredits(targetResults: unknown): number {
   if (!Array.isArray(targetResults)) return 0;
   return targetResults.reduce((total: number, run: unknown) => {
@@ -378,6 +407,8 @@ export async function createMonitor(params: {
   input: CreateMonitorRequest;
   nextRunAt: Date;
   intervalMs: number;
+  /** Partner's `External-Request-Id`; a scheduled run writes no requests row to find it on later. */
+  partnerJobToken?: string | null;
 }): Promise<MonitorRow> {
   const targets = ensureTargetIds(params.input.targets);
   const judgeEnabled =
@@ -390,8 +421,7 @@ export async function createMonitor(params: {
   const estimatedCreditsPerMonth =
     estimatedCreditsPerRun * estimateRunsPerMonth(params.intervalMs);
 
-  // Omit goal/judge_enabled keys when undefined so a pre-migration DB
-  // doesn't reject the insert. Migration lives in a separate repo.
+  // Omit goal/judge_enabled/partner_job_token when undefined so a pre-migration DB doesn't reject the insert.
   const insert: typeof schema.monitors.$inferInsert = {
     id: uuidv7(),
     team_id: params.teamId,
@@ -405,6 +435,9 @@ export async function createMonitor(params: {
     webhook: params.input.webhook ?? null,
     notification: params.input.notification ?? null,
   };
+  if (params.partnerJobToken) {
+    insert.partner_job_token = params.partnerJobToken;
+  }
   if (params.input.goal !== undefined) {
     insert.goal = normalizeGoal(params.input.goal);
   }
@@ -502,8 +535,14 @@ export async function updateMonitor(params: {
   if (params.input.status !== undefined) patch.status = params.input.status;
   if (params.input.webhook !== undefined)
     patch.webhook = params.input.webhook ?? null;
-  if (params.input.notification !== undefined) {
-    patch.notification = params.input.notification ?? null;
+  // Only write when the caller sent config; treat empty {} (legacy default) as
+  // "leave unchanged" rather than clobbering stored email settings.
+  if (
+    params.input.notification !== undefined &&
+    params.input.notification !== null &&
+    Object.keys(params.input.notification).length > 0
+  ) {
+    patch.notification = params.input.notification;
   }
   if (params.input.retentionDays !== undefined) {
     patch.retention_days = params.input.retentionDays;
@@ -523,10 +562,8 @@ export async function updateMonitor(params: {
     patch.next_run_at = params.nextRunAt?.toISOString() ?? null;
   }
 
-  // Re-estimate whenever any cost input changed. Merge the patch with the
-  // current monitor row so a goal/judge-only update still recalculates
-  // against the existing targets + schedule, and a targets-only update
-  // preserves an already-enabled judge.
+  // Re-estimate whenever any cost input changed, merging the patch with the current
+  // row so partial updates recalculate against existing targets/schedule/judge.
   const costInputsChanged =
     params.input.targets !== undefined ||
     params.input.judgeEnabled !== undefined ||
@@ -610,9 +647,45 @@ export async function createMonitorCheck(params: {
   scheduledFor?: string | null;
   status?: MonitorCheckRow["status"];
 }): Promise<MonitorCheckRow> {
+  const pdfTargetIds = params.monitor.targets
+    .filter(
+      target =>
+        target.type !== "search" &&
+        shouldParsePDF(target.scrapeOptions?.parsers as any),
+    )
+    .map(target => target.id);
+  const previousPages = pdfTargetIds.length
+    ? await run(
+        () =>
+          // This decides how much balance is held: a lagging replica can hide
+          // pages saved by the previous run and under-reserve known PDF costs.
+          db
+            .select({
+              target_id: schema.monitor_pages.target_id,
+              url: schema.monitor_pages.url,
+              metadata: schema.monitor_pages.metadata,
+            })
+            .from(schema.monitor_pages)
+            .where(
+              and(
+                eq(schema.monitor_pages.monitor_id, params.monitor.id),
+                eq(schema.monitor_pages.team_id, params.monitor.team_id),
+                inArray(schema.monitor_pages.target_id, pdfTargetIds),
+                eq(schema.monitor_pages.is_removed, false),
+                inArray(schema.monitor_pages.last_status, [
+                  "new",
+                  "changed",
+                  "same",
+                ]),
+              ),
+            ),
+        "Failed to read previous monitor pages for credit reservation",
+      )
+    : [];
   const estimated = estimateMonitorCreditsPerRun(
     params.monitor.targets,
     Boolean(params.monitor.judge_enabled) && Boolean(params.monitor.goal),
+    previousPages,
   );
   const [data] = await run(
     () =>
@@ -776,20 +849,75 @@ export async function getMonitorCheck(
   return (data ?? null) as MonitorCheckRow | null;
 }
 
-export async function listRunningMonitorChecks(
-  limit: number = 100,
-): Promise<MonitorCheckRow[]> {
-  const data = await run(
+// Finalizers must observe terminal writes before deciding whether to settle a hold.
+export async function getMonitorCheckForUpdate(
+  teamId: string,
+  monitorId: string,
+  checkId: string,
+): Promise<MonitorCheckRow | null> {
+  const [data] = await run(
     () =>
       db
         .select()
         .from(schema.monitor_checks)
-        .where(eq(schema.monitor_checks.status, "running"))
-        .orderBy(asc(schema.monitor_checks.created_at))
+        .where(
+          and(
+            eq(schema.monitor_checks.id, checkId),
+            eq(schema.monitor_checks.monitor_id, monitorId),
+            eq(schema.monitor_checks.team_id, teamId),
+          ),
+        )
+        .limit(1),
+    "Failed to get monitor check for update",
+  );
+  return (data ?? null) as MonitorCheckRow | null;
+}
+
+export async function listRunningMonitorChecks(
+  limit: number = 100,
+  page?: {
+    after?: Pick<MonitorCheckRow, "created_at" | "id">;
+    through?: Pick<MonitorCheckRow, "created_at" | "id">;
+    newest?: boolean;
+  },
+): Promise<
+  Pick<MonitorCheckRow, "id" | "monitor_id" | "team_id" | "created_at">[]
+> {
+  const order = page?.newest ? desc : asc;
+  const data = await run(
+    () =>
+      dbRr
+        .select({
+          id: schema.monitor_checks.id,
+          monitor_id: schema.monitor_checks.monitor_id,
+          team_id: schema.monitor_checks.team_id,
+          created_at: schema.monitor_checks.created_at,
+        })
+        .from(schema.monitor_checks)
+        .where(
+          and(
+            eq(schema.monitor_checks.status, "running"),
+            page?.through &&
+              lte(schema.monitor_checks.created_at, page.through.created_at),
+            page?.through &&
+              sql`(${schema.monitor_checks.created_at}, ${schema.monitor_checks.id}) <= (${page.through.created_at}::timestamptz, ${page.through.id}::uuid)`,
+            page?.after &&
+              gte(schema.monitor_checks.created_at, page.after.created_at),
+            page?.after &&
+              sql`(${schema.monitor_checks.created_at}, ${schema.monitor_checks.id}) > (${page.after.created_at}::timestamptz, ${page.after.id}::uuid)`,
+          ),
+        )
+        .orderBy(
+          order(schema.monitor_checks.created_at),
+          order(schema.monitor_checks.id),
+        )
         .limit(limit),
     "Failed to list running monitor checks",
   );
-  return data as MonitorCheckRow[];
+  return data as Pick<
+    MonitorCheckRow,
+    "id" | "monitor_id" | "team_id" | "created_at"
+  >[];
 }
 
 export async function listMonitorChecks(params: {
@@ -821,6 +949,60 @@ export async function listMonitorChecks(params: {
   return data as MonitorCheckRow[];
 }
 
+/**
+ * The leading run of credit-skipped checks ending at the newest, so one
+ * successful check resets it. Derived rather than counted: a stored counter
+ * would be a second source of truth to keep correct across retries.
+ */
+export async function countRecentConsecutiveSkippedForCredits(params: {
+  teamId: string;
+  monitorId: string;
+  limit: number;
+}): Promise<number> {
+  const rows = await run(
+    () =>
+      dbRr
+        .select({ status: schema.monitor_checks.status })
+        .from(schema.monitor_checks)
+        .where(
+          and(
+            eq(schema.monitor_checks.monitor_id, params.monitorId),
+            eq(schema.monitor_checks.team_id, params.teamId),
+          ),
+        )
+        .orderBy(desc(schema.monitor_checks.created_at))
+        .limit(params.limit),
+    "Failed to count skipped monitor checks",
+  );
+
+  let streak = 0;
+  for (const row of rows) {
+    if (row.status !== "skipped_no_credits") break;
+    streak += 1;
+  }
+  return streak;
+}
+
+/**
+ * `paused`, not `deleted`: nothing a partner says should destroy a customer's
+ * configuration. `monitoring_claim_due_monitors` only claims `active` rows, so
+ * this is enough to stop the runs.
+ */
+export async function pauseMonitor(monitorId: string): Promise<void> {
+  await run(
+    () =>
+      db
+        .update(schema.monitors)
+        .set({
+          status: "paused",
+          next_run_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .where(eq(schema.monitors.id, monitorId)),
+    "Failed to pause monitor",
+  );
+}
+
 export async function updateMonitorCheck(
   checkId: string,
   patch: Partial<MonitorCheckRow>,
@@ -840,6 +1022,44 @@ export async function updateMonitorCheck(
   return data as MonitorCheckRow;
 }
 
+// Atomic variant of updateMonitorCheck that only writes while the check is still
+// running. A late finalize write that lost the race to the catch path (which marks
+// the check failed) becomes a no-op instead of stamping results/searchCompleted onto
+// an already-terminal check. Returns the row if it applied, else null.
+export async function updateMonitorCheckIfRunning(
+  checkId: string,
+  patch: Partial<MonitorCheckRow>,
+): Promise<MonitorCheckRow | null> {
+  return updateMonitorCheckIfStatus(checkId, "running", patch);
+}
+
+// The terminal transition grants ownership of settlement and its follow-up work.
+// A competing worker must not confirm/release the hold when this returns null.
+export async function updateMonitorCheckIfStatus(
+  checkId: string,
+  expectedStatus: "queued" | "running",
+  patch: Partial<MonitorCheckRow>,
+): Promise<MonitorCheckRow | null> {
+  const [data] = await run(
+    () =>
+      db
+        .update(schema.monitor_checks)
+        .set({
+          ...patch,
+          updated_at: new Date().toISOString(),
+        })
+        .where(
+          and(
+            eq(schema.monitor_checks.id, checkId),
+            eq(schema.monitor_checks.status, expectedStatus),
+          ),
+        )
+        .returning(),
+    "Failed to update monitor check",
+  );
+  return (data as MonitorCheckRow) ?? null;
+}
+
 export async function insertMonitorCheckPages(
   pages: MonitorCheckPageInsert[],
 ): Promise<void> {
@@ -855,6 +1075,31 @@ export async function insertMonitorCheckPages(
         })),
       ),
     "Failed to insert monitor check pages",
+  );
+}
+
+// Makes an inline write idempotent: a redelivered check clears its prior rows
+// before re-inserting, so crash-and-redeliver can't duplicate pages. Pass `url`
+// to scope the clear to a single page so the per-URL scrape path replaces only
+// its own row without clobbering sibling pages of the same target. Partition-safe
+// (no unique constraint needed).
+export async function deleteMonitorCheckPages(params: {
+  checkId: string;
+  targetId: string;
+  url?: string;
+}): Promise<void> {
+  const conditions = [
+    eq(schema.monitor_check_pages.check_id, params.checkId),
+    eq(schema.monitor_check_pages.target_id, params.targetId),
+  ];
+  if (params.url !== undefined) {
+    conditions.push(
+      eq(schema.monitor_check_pages.url_hash, hashMonitorUrl(params.url)),
+    );
+  }
+  await run(
+    () => db.delete(schema.monitor_check_pages).where(and(...conditions)),
+    "Failed to delete monitor check pages",
   );
 }
 
@@ -982,6 +1227,9 @@ export async function upsertMonitorPage(params: {
   scrapeId: string | null;
   status: "same" | "new" | "changed" | "removed" | "error";
   metadata?: unknown;
+  // When the caller's finalize times out it aborts this signal; we then skip the
+  // write so an orphaned baseline can't poison the next run's dedup state.
+  abortSignal?: AbortSignal;
 }): Promise<void> {
   const now = new Date().toISOString();
 
@@ -990,6 +1238,8 @@ export async function upsertMonitorPage(params: {
     targetId: params.targetId,
     url: params.url,
   });
+
+  if (params.abortSignal?.aborted) return;
 
   if (!existing) {
     await run(
@@ -1043,6 +1293,108 @@ export async function upsertMonitorPage(params: {
         .set(patch)
         .where(eq(schema.monitor_pages.id, existing.id)),
     "Failed to update monitor page",
+  );
+}
+
+type BulkUpsertMonitorPageRow = {
+  url: string;
+  urlHash?: Buffer;
+  status: "same" | "new" | "changed" | "removed" | "error";
+  metadata?: unknown;
+  source: "explicit" | "discovered";
+  scrapeId: string | null;
+};
+
+// Bulk equivalent of upsertMonitorPage: collapses an N-page upsert from ~2N
+// sequential round-trips (replica read + primary write per page) into ONE atomic
+// INSERT ... ON CONFLICT DO UPDATE keyed by the (monitor_id, target_id, url_hash)
+// unique index. Per-row field rules mirror upsertMonitorPage exactly, expressed in
+// the conflict set via `excluded` + CASE so no read is needed and Drizzle handles
+// the enum/jsonb column types (no hand-written casts that can drift from the schema).
+export async function bulkUpsertMonitorPages(params: {
+  monitorId: string;
+  teamId: string;
+  targetId: string;
+  checkId: string;
+  rows: BulkUpsertMonitorPageRow[];
+  // When finalize times out the caller aborts this signal; we then skip the whole
+  // write so an aborted finalize leaves monitor_pages untouched (no partial baseline).
+  abortSignal?: AbortSignal;
+}): Promise<void> {
+  if (params.abortSignal?.aborted) return;
+
+  // Dedup by url_hash (last wins) so a repeated URL can't double-insert, and sort
+  // by url_hash for a deterministic row-lock order.
+  const byHash = new Map<
+    string,
+    BulkUpsertMonitorPageRow & { urlHash: Buffer }
+  >();
+  for (const row of params.rows) {
+    const urlHash = row.urlHash ?? hashMonitorUrl(row.url);
+    byHash.set(urlHash.toString("hex"), { ...row, urlHash });
+  }
+  if (byHash.size === 0) return;
+  const rows = [...byHash.values()].sort((a, b) =>
+    a.urlHash.toString("hex") < b.urlHash.toString("hex") ? -1 : 1,
+  );
+
+  const now = new Date().toISOString();
+
+  // Build every row as if newly inserted; ON CONFLICT applies the existing-row
+  // rules via `excluded` + CASE so the whole upsert is ONE atomic statement — no
+  // separate read, no separate update — and Drizzle maps the enum/jsonb types from
+  // the schema, so there are no hand-written casts that can drift from the columns.
+  const values = rows.map(row => {
+    const isRemoved = row.status === "removed";
+    const isChangedOrNew = row.status === "changed" || row.status === "new";
+    return {
+      monitor_id: params.monitorId,
+      team_id: params.teamId,
+      target_id: params.targetId,
+      url: row.url,
+      url_hash: row.urlHash,
+      source: row.source,
+      first_seen_check_id: params.checkId,
+      last_seen_check_id: isRemoved ? null : params.checkId,
+      last_changed_check_id: isChangedOrNew ? params.checkId : null,
+      last_scrape_id: row.scrapeId,
+      last_status: row.status,
+      is_removed: isRemoved,
+      removed_at: isRemoved ? now : null,
+      metadata: row.metadata ?? null,
+      created_at: now,
+      updated_at: now,
+    };
+  });
+
+  if (params.abortSignal?.aborted) return;
+
+  await run(
+    () =>
+      db
+        .insert(schema.monitor_pages)
+        .values(values)
+        .onConflictDoUpdate({
+          target: [
+            schema.monitor_pages.monitor_id,
+            schema.monitor_pages.target_id,
+            schema.monitor_pages.url_hash,
+          ],
+          set: {
+            last_status: sql`excluded.last_status`,
+            is_removed: sql`excluded.is_removed`,
+            removed_at: sql`excluded.removed_at`,
+            // Preserve prior metadata when the new row carries none.
+            metadata: sql`coalesce(excluded.metadata, ${schema.monitor_pages.metadata})`,
+            // last_seen / last_scrape advance only when not removed; else preserved.
+            last_seen_check_id: sql`case when excluded.is_removed then ${schema.monitor_pages.last_seen_check_id} else excluded.last_seen_check_id end`,
+            last_scrape_id: sql`case when excluded.is_removed then ${schema.monitor_pages.last_scrape_id} else excluded.last_scrape_id end`,
+            // last_changed advances only on new/changed; first_seen is never touched.
+            last_changed_check_id: sql`case when excluded.last_status in ('new','changed') then excluded.last_changed_check_id else ${schema.monitor_pages.last_changed_check_id} end`,
+            updated_at: sql`excluded.updated_at`,
+          },
+        }),
+    "Failed to bulk upsert monitor pages",
   );
 }
 

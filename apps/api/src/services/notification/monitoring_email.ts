@@ -3,7 +3,7 @@ import escapeHtml from "escape-html";
 import { eq } from "drizzle-orm";
 import { config } from "../../config";
 import { logger as _logger } from "../../lib/logger";
-import { db } from "../../db/connection";
+import { dbRr } from "../../db/connection";
 import * as schema from "../../db/schema";
 import type { MonitorCheckRow, MonitorRow } from "../monitoring/types";
 import {
@@ -14,11 +14,17 @@ import {
   touchRecipientsNotified,
   type MonitorEmailRecipientRow,
 } from "../monitoring/email_recipients";
+import {
+  humanFacingAlertPages,
+  noiseOmittedFromAlertPages,
+} from "./monitoring_alert_pages";
 
 const logger = _logger.child({ module: "monitoring-email" });
 
 const FROM_ADDRESS = "Firecrawl <notifications@notifications.firecrawl.dev>";
 const REPLY_TO_ADDRESS = "help@firecrawl.com";
+// Monitors created after email opt-in shipped always have recipient rows.
+const EMAIL_OPT_IN_CUTOFF = Date.parse("2026-06-01T00:00:00Z");
 
 type MonitoringEmailPage = {
   url: string;
@@ -85,6 +91,13 @@ export type MonitoringEmailPayload = {
   };
   pages: MonitoringEmailPage[];
   creditsUsed: number | null;
+  // Changed pages removed from `pages` because judging called them noise.
+  // Set only when every changed page is in this list, so the number is the
+  // whole check rather than the 100-page notification window.
+  noiseOmitted?: number;
+  // Noise rows were hidden, but changed pages exist outside this list. The
+  // summary then must not state a noise total.
+  hidePartialNoiseCount?: boolean;
   // When omitted, the footer drops the unsubscribe row.
   unsubscribeUrl?: string;
 };
@@ -96,7 +109,7 @@ async function getTeamEmails(teamId: string): Promise<string[]> {
     email_preferences: string[] | null;
   }[];
   try {
-    rows = await db
+    rows = await dbRr
       .select({
         email: schema.users.email,
         unsubscribed_all: schema.notification_preferences.unsubscribed_all,
@@ -163,6 +176,30 @@ export function buildRecipientUnsubscribeUrl(token: string): string {
   return buildPublicWebUrl("/monitoring/email/unsubscribe", token);
 }
 
+function formatChangedLine(params: {
+  changed: number;
+  meaningfulCount: number;
+  listedNoiseCount: number;
+  noiseOmitted: number;
+  hasJudgment: boolean;
+  hidePartialNoiseCount: boolean;
+}): string {
+  const { changed, meaningfulCount, listedNoiseCount, noiseOmitted } = params;
+  if (params.hidePartialNoiseCount) {
+    return meaningfulCount > 0
+      ? `Changed: ${changed} (${meaningfulCount} meaningful)`
+      : `Changed: ${changed}`;
+  }
+  if (!params.hasJudgment) return `Changed: ${changed}`;
+  if (noiseOmitted > 0 && listedNoiseCount === 0) {
+    return `Changed: ${changed} (${meaningfulCount} meaningful, ${noiseOmitted} noise omitted)`;
+  }
+  if (noiseOmitted > 0) {
+    return `Changed: ${changed} (${meaningfulCount} meaningful, ${listedNoiseCount} noise, ${noiseOmitted} noise omitted)`;
+  }
+  return `Changed: ${changed} (${meaningfulCount} meaningful, ${listedNoiseCount} noise)`;
+}
+
 function buildUnsubscribeFooter(unsubscribeUrl: string): string {
   const safe = escapeHtml(unsubscribeUrl);
   return `<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0 12px;" />
@@ -210,11 +247,19 @@ export function buildHtml(payload: MonitoringEmailPayload): string {
   const meaningfulCount = judgedPages.filter(
     p => p.judgment!.meaningful,
   ).length;
-  const noiseCount = judgedPages.length - meaningfulCount;
-  const changedLine =
-    judgedPages.length > 0
-      ? `Changed: ${payload.summary.changed} (${meaningfulCount} meaningful, ${noiseCount} noise)`
-      : `Changed: ${payload.summary.changed}`;
+  const listedNoiseCount = judgedPages.length - meaningfulCount;
+  const noiseOmitted = payload.noiseOmitted ?? 0;
+  // Counts come from the pages still rendered, plus noise rows removed above
+  // when that removal count covers every changed page. An empty list must not
+  // leave a heading, and a truncated window must not report "0 noise".
+  const changedLine = formatChangedLine({
+    changed: payload.summary.changed,
+    meaningfulCount,
+    listedNoiseCount,
+    noiseOmitted,
+    hasJudgment: judgedPages.length > 0 || noiseOmitted > 0,
+    hidePartialNoiseCount: payload.hidePartialNoiseCount === true,
+  });
 
   return `Hey there,<br/>
 <p>Your Firecrawl monitor <strong>${escapeHtml(payload.monitorName)}</strong> detected activity.</p>
@@ -296,7 +341,7 @@ export async function sendMonitoringConfirmationEmail(params: {
     const { error } = await resend.emails.send({
       from: FROM_ADDRESS,
       to: params.recipient.email,
-      reply_to: REPLY_TO_ADDRESS,
+      replyTo: REPLY_TO_ADDRESS,
       subject: `Confirm subscription: Firecrawl monitor "${params.monitorName}"`,
       html,
     });
@@ -357,7 +402,10 @@ async function resolveSendableRecipients(
     // as confirmed so existing alerts keep flowing without a DB backfill.
     // Partial-row monitors keep strict gating — missing addresses stay
     // pending rather than getting auto-confirmed.
-    if (rows.length === 0) {
+    if (
+      rows.length === 0 &&
+      Date.parse(monitor.created_at) < EMAIL_OPT_IN_CUTOFF
+    ) {
       const legacyRows = await Promise.all(
         explicitConfigured.map(async email => {
           const { row } = await ensureMonitorEmailRecipient({
@@ -485,9 +533,13 @@ export async function sendMonitoringEmailSummary(params: {
   // complete (a missed meaningful alert is worse than a noisy one).
   if (params.monitor.judge_enabled && params.monitor.goal) {
     const changedPages = params.pages.filter(p => p.status === "changed");
-    const nonChangedActivity = params.pages.some(
-      p => p.status === "new" || p.status === "removed" || p.status === "error",
-    );
+    // Use the authoritative check counters (aggregated over ALL pages), not the
+    // page list — the runner caps `pages` at 100, so scanning it can miss
+    // new/removed/error activity beyond the cap and wrongly suppress the email.
+    const nonChangedActivity =
+      params.check.new_count > 0 ||
+      params.check.removed_count > 0 ||
+      params.check.error_count > 0;
     const changedListComplete =
       changedPages.length >= params.check.changed_count;
     if (changedPages.length > 0 && !nonChangedActivity && changedListComplete) {
@@ -564,6 +616,15 @@ export async function sendMonitoringEmailSummary(params: {
     checkId: params.check.id,
   });
 
+  // Suppression already ran on the full page list. The rendered list drops
+  // changed pages the judge called noise; new/removed/error/unjudged stay.
+  const alertPages = humanFacingAlertPages(params.monitor, params.pages);
+  const noiseSummary = noiseOmittedFromAlertPages(
+    params.monitor,
+    params.check,
+    params.pages,
+  );
+
   // One email per recipient: unique unsubscribe links + no recipient leakage.
   const sendResults = await Promise.all(
     resolved.confirmedRecipients.map(async recipient => {
@@ -579,7 +640,9 @@ export async function sendMonitoringEmailSummary(params: {
           error: params.check.error_count,
           totalPages: params.check.total_pages,
         },
-        pages: params.pages,
+        pages: alertPages,
+        noiseOmitted: noiseSummary.noiseOmitted,
+        hidePartialNoiseCount: noiseSummary.hidePartialNoiseCount,
         creditsUsed: params.check.actual_credits,
         unsubscribeUrl: buildRecipientUnsubscribeUrl(recipient.token),
       };
@@ -588,7 +651,7 @@ export async function sendMonitoringEmailSummary(params: {
         const { error } = await resend.emails.send({
           from: FROM_ADDRESS,
           to: recipient.email,
-          reply_to: REPLY_TO_ADDRESS,
+          replyTo: REPLY_TO_ADDRESS,
           subject: `Monitor changes detected: ${params.monitor.name}`,
           html: buildHtml(payload),
         });

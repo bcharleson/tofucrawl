@@ -4,6 +4,7 @@ import {
   crawl,
   crawlOngoing,
   crawlStart,
+  describeV1,
   Identity,
   idmux,
   scrapeTimeout,
@@ -12,7 +13,6 @@ import request from "supertest";
 import { it, expect } from "vitest";
 import {
   ALLOW_TEST_SUITE_WEBSITE,
-  describeIf,
   TEST_API_URL,
   TEST_SUITE_WEBSITE,
 } from "../lib";
@@ -27,7 +27,7 @@ beforeAll(async () => {
   });
 }, 10000);
 
-describe("UUID validation", () => {
+describeV1()("UUID validation", () => {
   it.concurrent("rejects malformed UUIDs for crawl status", async () => {
     const response = await request(TEST_API_URL)
       .get("/v1/crawl/not-a-uuid")
@@ -55,12 +55,12 @@ describe("UUID validation", () => {
   });
 });
 
-describeIf(ALLOW_TEST_SUITE_WEBSITE)("Crawl tests", () => {
+describeV1(ALLOW_TEST_SUITE_WEBSITE)("Crawl tests", () => {
   const base = TEST_SUITE_WEBSITE;
   const baseUrl = new URL(base);
   const baseDomain = baseUrl.hostname;
 
-  it.concurrent(
+  it(
     "works",
     async () => {
       const results = await crawl(
@@ -76,7 +76,7 @@ describeIf(ALLOW_TEST_SUITE_WEBSITE)("Crawl tests", () => {
     10 * scrapeTimeout,
   );
 
-  it.concurrent(
+  it(
     "works with ignoreSitemap: true",
     async () => {
       const results = await crawl(
@@ -93,12 +93,12 @@ describeIf(ALLOW_TEST_SUITE_WEBSITE)("Crawl tests", () => {
     10 * scrapeTimeout,
   );
 
-  it.concurrent(
+  it(
     "filters URLs properly",
     async () => {
       const res = await crawl(
         {
-          url: base,
+          url: `${TEST_SUITE_WEBSITE}/blog`,
           includePaths: ["^/blog$"],
           limit: 10,
         },
@@ -140,7 +140,7 @@ describeIf(ALLOW_TEST_SUITE_WEBSITE)("Crawl tests", () => {
   //   10 * scrapeTimeout,
   // );
 
-  it.concurrent(
+  it(
     "delay parameter works",
     async () => {
       await crawl(

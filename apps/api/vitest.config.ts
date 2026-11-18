@@ -1,10 +1,6 @@
 import { defineConfig } from "vitest/config";
-import tsconfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
-  // Vitest does not read tsconfig `paths` on its own; this plugin honors the
-  // x402 / x402/* / x402-express aliases declared in tsconfig.json.
-  plugins: [tsconfigPaths()],
   resolve: {
     alias: [
       // pdf-parse's package entry runs a debug self-test (reading a sample PDF)
@@ -23,7 +19,7 @@ export default defineConfig({
     // snips use a 90s scrapeTimeout constant; give per-test/hook headroom.
     testTimeout: 120_000,
     hookTimeout: 120_000,
-    // Real servers/sockets need a moment to drain (was Jest's openHandlesTimeout).
+    // Real servers/sockets need a moment to drain.
     teardownTimeout: 30_000,
     // junit is built-in; same output path the CI Python parser reads.
     reporters: ["default", "junit"],

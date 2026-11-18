@@ -4,11 +4,14 @@ import { existsSync } from "fs";
 import * as net from "net";
 import { basename, join } from "path";
 import { HTML_TO_MARKDOWN_PATH } from "./natives";
+import { startRole } from "./main";
 
 const childProcesses = new Set<ChildProcess>();
 const stopping = new WeakSet<ChildProcess>(); // processes we're intentionally stopping
 
 let IS_DEV = false;
+// The file to start a process role with: `node <roleEntry> <role>`.
+let roleEntry = "";
 let restartSignal: AbortController | null = null;
 let shuttingDown = false;
 let nuqPostgresContainer: {
@@ -748,7 +751,7 @@ async function setupFdb(): Promise<Services["fdb"]> {
   // configured" failure and surface any real configure error.
   const configure = execForward(
     `${runtime}@fdb-configure`,
-    `${runtime} exec ${containerName} sh -c 'out=$(fdbcli --exec "configure new single memory" 2>&1); status=$?; printf "%s\\n" "$out"; if [ "$status" -eq 0 ]; then exit 0; fi; printf "%s\\n" "$out" | grep -Eiq "already.*configured|database.*configured"'`,
+    `${runtime} exec ${containerName} sh -c 'out=$(fdbcli --exec "configure new single memory" 2>&1); status=$?; printf "%s\\n" "$out"; if [ "$status" -eq 0 ]; then exit 0; fi; printf "%s\\n" "$out" | grep -Eiq "already.*configured|database.*configured|database.*already exists"'`,
   );
   await configure.promise;
 
@@ -827,11 +830,16 @@ async function startServices(command?: string[]): Promise<Services> {
 
   logger.section("Starting services");
 
+  const roleCommand = (role: string, script: string) =>
+    process.argv[2] === "--start-docker"
+      ? `node ${shellEscape(roleEntry)} ${role}`
+      : `pnpm ${script}`;
+  const nuqWorkerRole =
+    config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker";
+
   const api = execForward(
     "api",
-    process.argv[2] === "--start-docker"
-      ? "node dist/src/index.js"
-      : "pnpm server:production:nobuild",
+    roleCommand("api", "server:production:nobuild"),
     {
       NUQ_REDUCE_NOISE: "true",
       NUQ_POD_NAME: "api",
@@ -840,9 +848,7 @@ async function startServices(command?: string[]): Promise<Services> {
 
   const worker = execForward(
     "worker",
-    process.argv[2] === "--start-docker"
-      ? "node dist/src/services/queue-worker.js"
-      : "pnpm worker:production",
+    roleCommand("queue-worker", "worker:production"),
     {
       NUQ_REDUCE_NOISE: "true",
       NUQ_POD_NAME: "worker",
@@ -852,9 +858,7 @@ async function startServices(command?: string[]): Promise<Services> {
 
   const extractWorker = execForward(
     "extract-worker",
-    process.argv[2] === "--start-docker"
-      ? "node dist/src/services/extract-worker.js"
-      : "pnpm extract-worker:production",
+    roleCommand("extract-worker", "extract-worker:production"),
     {
       NUQ_REDUCE_NOISE: "true",
       NUQ_POD_NAME: "extract-worker",
@@ -864,14 +868,12 @@ async function startServices(command?: string[]): Promise<Services> {
 
   const nuqWorkers = Array.from({ length: NUQ_WORKER_COUNT }, (_, i) =>
     execForward(
-      `${config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker"}-${i}`,
-      process.argv[2] === "--start-docker"
-        ? `node dist/src/services/worker/${config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker"}.js`
-        : `pnpm ${config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker"}:production`,
+      `${nuqWorkerRole}-${i}`,
+      roleCommand(nuqWorkerRole, `${nuqWorkerRole}:production`),
       {
         NUQ_WORKER_PORT: String(NUQ_WORKER_START_PORT + i),
         NUQ_REDUCE_NOISE: "true",
-        NUQ_POD_NAME: `${config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker"}-${i}`,
+        NUQ_POD_NAME: `${nuqWorkerRole}-${i}`,
       },
     ),
   );
@@ -881,9 +883,7 @@ async function startServices(command?: string[]): Promise<Services> {
       ? undefined
       : execForward(
           "nuq-prefetch-worker",
-          process.argv[2] === "--start-docker"
-            ? "node dist/src/services/worker/nuq-prefetch-worker.js"
-            : "pnpm nuq-prefetch-worker:production",
+          roleCommand("nuq-prefetch-worker", "nuq-prefetch-worker:production"),
           {
             NUQ_PREFETCH_WORKER_PORT: String(NUQ_PREFETCH_WORKER_PORT),
             NUQ_REDUCE_NOISE: "true",
@@ -897,9 +897,10 @@ async function startServices(command?: string[]): Promise<Services> {
       ? undefined
       : execForward(
           "nuq-reconciler",
-          process.argv[2] === "--start-docker"
-            ? "node dist/src/services/worker/nuq-reconciler-worker.js"
-            : "pnpm nuq-reconciler-worker:production",
+          roleCommand(
+            "nuq-reconciler-worker",
+            "nuq-reconciler-worker:production",
+          ),
           {
             NUQ_RECONCILER_WORKER_PORT: String(NUQ_RECONCILER_WORKER_PORT),
             NUQ_REDUCE_NOISE: "true",
@@ -910,9 +911,7 @@ async function startServices(command?: string[]): Promise<Services> {
   const indexWorker = config.USE_DB_AUTHENTICATION
     ? execForward(
         "index-worker",
-        process.argv[2] === "--start-docker"
-          ? "node dist/src/services/indexing/index-worker.js"
-          : "pnpm index-worker:production",
+        roleCommand("index-worker", "index-worker:production"),
         {
           NUQ_REDUCE_NOISE: "true",
           NUQ_POD_NAME: "index-worker",
@@ -920,12 +919,11 @@ async function startServices(command?: string[]): Promise<Services> {
       )
     : undefined;
 
-  // tests hammer the API instantly, so we need to ensure it's running before launching tests
   if (
     command &&
     Array.isArray(command) &&
     command[0] === "pnpm" &&
-    command[1].startsWith("test:snips")
+    (command[1].startsWith("test:snips") || command[1] === "exec")
   ) {
     logger.info(`Waiting for API on localhost:${PORT}`);
     await waitForPort(Number(PORT), "localhost");
@@ -1074,7 +1072,15 @@ async function runDevMode(): Promise<void> {
   });
 
   logger.section("Starting development mode");
-  watch.start("--project", ".");
+  // The typescript package is aliased to @typescript/typescript6 (which only
+  // ships tsc6), so tsc-watch's default typescript/bin/tsc does not resolve;
+  // point it at TypeScript 7's tsc explicitly, like the package.json scripts.
+  watch.start(
+    "--compiler",
+    "./node_modules/typescript-7/bin/tsc",
+    "--project",
+    ".",
+  );
 
   await new Promise<void>(resolve => {
     const stop = () => {
@@ -1109,10 +1115,8 @@ async function waitForTermination(services: Services): Promise<void> {
 
   const promises: Promise<void>[] = [
     new Promise<void>(resolve => {
-      if (require.main === module) {
-        process.on("SIGINT", resolve);
-        process.on("SIGTERM", resolve);
-      }
+      process.on("SIGINT", resolve);
+      process.on("SIGTERM", resolve);
     }),
   ];
 
@@ -1195,10 +1199,8 @@ function printUsage() {
 }
 
 async function main() {
-  if (require.main === module) {
-    process.on("SIGINT", gracefulShutdown);
-    process.on("SIGTERM", gracefulShutdown);
-  }
+  process.on("SIGINT", gracefulShutdown);
+  process.on("SIGTERM", gracefulShutdown);
 
   try {
     if (process.argv.length < 3) {
@@ -1236,9 +1238,16 @@ process.on("unhandledRejection", async (reason, promise) => {
   process.exit(1);
 });
 
-main().catch(async error => {
-  logger.error("Fatal error in main");
-  console.error(error?.stack || error?.message || error);
-  await gracefulShutdown();
-  process.exit(1);
-});
+export async function start(env: { entry: string }) {
+  roleEntry = env.entry;
+  await main().catch(async error => {
+    logger.error("Fatal error in main");
+    console.error(error?.stack || error?.message || error);
+    await gracefulShutdown();
+    process.exit(1);
+  });
+}
+
+if (require.main === module) {
+  void startRole("harness");
+}
